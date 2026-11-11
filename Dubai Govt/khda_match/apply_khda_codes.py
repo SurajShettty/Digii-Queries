@@ -1,7 +1,7 @@
 """Apply KHDA codes (with fuzzy matching) to the output of a Dubai Govt report query.
 
 The report queries return plain Digii values in the coded columns (e.g. 'Indian', 'Undergraduate'). For each
-value this script uses the confirmed mapping, else exact / normalised / prefix / fuzzy matching (khda_match),
+value this script uses the confirmed mapping, else exact / normalised / prefix / fuzzy matching (see KHDA matcher),
 else the column default, and writes:
 
     <output>        the report data with KHDA codes
@@ -19,18 +19,20 @@ Usage: set the paths below and run `python apply_khda_codes.py`, or override the
     python apply_khda_codes.py enrollment.csv enrollment_khda.csv --master master_value.csv --confirmed digii_code_map.csv
     python apply_khda_codes.py graduates.xlsx out.xlsx --master master_value.csv --strict     # no guesses
 The report is detected from the input's columns; --report graduates (or REPORT below) forces it.
---offline uses the unit-test sample lists instead of the KHDA files (for trying the script only).
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import re
 import sys
+import unicodedata
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from difflib import SequenceMatcher
 from pathlib import Path
-
-from khda_match import KhdaMatcher, Match, fold
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 # ---------------------------------------------------------------------- settings
 REPORT         = None                                                   # None = detect from the columns, or a REPORTS key
@@ -173,11 +175,319 @@ REPORTS = {
             "Course Degree": {"list": "degreeorprogramlevel", "default": "UD"}
         },
     },
+    # position is free text in Regulatory settings; the KHDA labels combine titles ("President/CEO/Chancellor"),
+    # so the single titles and short forms are given as aliases. Unmatched positions -> review sheet.
+    "institute_leadership_contact": {
+        "columns": {
+            "Executive position": {"list": "governancepositions", "default": None, "aliases": {
+                "President": "PR", "CEO": "PR", "Chief Executive Officer": "PR", "Chancellor": "PR",
+                "BOT": "BOT", "Trustee": "BOT", "Board of Trustees": "BOT", "Board of Trustees Member": "BOT",
+                "BOT Chair": "BOTC", "Chair of the Board of Trustees": "BOTC", "Board of Trustees Chair": "BOTC",
+                "Chairman of the Board of Trustees": "BOTC",
+                "BOG": "BOG", "Governor": "BOG", "Board of Governors": "BOG", "Board of Governors Member": "BOG",
+                "BOG Chair": "BOGC", "Chair of the Board of Governors": "BOGC", "Board of Governors Chair": "BOGC",
+                "Chairman of the Board of Governors": "BOGC",
+            }},
+        },
+    },
+    # The KHDA labels of these lists are "<name>: <description>", so the Digii MOU Management dropdown options
+    # (and the KHDA short names) are given as aliases. Options with no clear code are left out -> review sheet.
+    "institute_partnerships": {
+        "columns": {
+            "Partner Type": {"list": "partnertype", "default": None, "aliases": {
+                "Corporate / Private": "CP", "Government": "GA", "Academic Institution": "EI",
+                "NGO / Non-profit": "NO", "Industry Body": "PA",
+                "Country": "CC", "Cultural Institution": "CI", "Community Organization": "CO",
+                "Corporation/Industry Partner": "CP", "Educational Institution": "EI",
+                "Foundation or Philanthropic Organization": "FP", "Government Agency": "GA",
+                "Healthcare Organization": "HC", "Nonprofit Organization": "NO", "Professional Association": "PA",
+                "Research Center/Institution": "RC", "Technology Provider": "TP",
+            }},
+            # KHDA uses the Event Category list for the partnership category
+            "Partnership Category": {"list": "eventcategory", "default": None, "aliases": {
+                "Academic": "AC", "Research": "RI", "Industry & Employment": "IN", "Community Engagement": "CE",
+                "Innovation & Entrepreneurship": "RI",
+                "Community Engagement and Outreach": "CE", "Health and Wellness": "HW",
+                "Industry and Career Connections": "IN", "Professional Development": "PD",
+                "Research and Innovation": "RI",
+            }},
+            "Partnership Type": {"list": "partnershiptype", "default": None, "aliases": {
+                "Research Collaboration": "RC", "Internship / Placement": "SI", "Joint Academic Programme": "JP",
+                "Student / Faculty Exchange": "IE", "Training & CPD": "TD",
+                "Curriculum Development": "CD", "Environmental and Sustainability Initiatives": "ES",
+                "Facilities and Resource Sharing": "FR", "Grants": "GR",
+                "Health and Wellness Programs (including sports)": "HW",
+                "International Exchange and Global Collaboration": "IE", "Innovation and Entrepreneurship": "IN",
+                "Joint Academic Program": "JP", "Public Policy": "PP", "Scholarships": "SC",
+                "Sponsorship and Funding Support": "SF", "Student Internship and Placement": "SI",
+                "Training and Development": "TD",
+            }},
+            # unmatched -> 19 (OTHER), as in institute_employers
+            "Partner Industry": {"list": "employmentindustry", "default": "19", "blank": None, "aliases": {
+                "Oil & Gas / Energy": "2", "Technology & IT": "10", "Finance & Banking": "11", "Healthcare": "17",
+                "Manufacturing": "3", "Construction & Real Estate": "6", "Hospitality & Tourism": "9",
+            }},
+            "Country": _NATIONALITY,
+            # MOA / LOI / NDA have no KHDA code yet -> review sheet
+            "Agreement type": {"list": "agreementtype", "default": None, "aliases": {
+                "MOU — Memorandum of Understanding": "MOU", "Memorandum of Understanding": "MOU",
+                "Memorandum of Understanding (MOU)": "MOU", "Service Contract": "CRT", "Contract": "CRT",
+            }},
+            "Area of Specialization": {"list": "areaofspecialization", "default": "99", "aliases": {
+                "Computer Science": "11", "Computer Engineering": "14", "Civil Engineering": "14",
+                "Business Administration": "52", "Health Professions": "51", "Biology": "26",
+                "Fine & Studio Arts": "50",
+            }},
+        },
+    },
 }
 
 REVIEW_HEADER = ["Column", "Digii value", "Rows", "Code applied", "Method", "Score", "Closest KHDA entries"]
 GUESS_METHODS = ("prefix", "fuzzy")
 
+
+# ---------------------------------------------------------------------- KHDA matcher
+#
+# Lookup order, first hit wins:
+#
+#     1. confirmed  digii_code_map row for the tenant (kind = list name, khda_code set) whose code exists in the list
+#     2. alias      extra value -> code pairs supplied by the caller (synonyms such as "Unmarried" -> "S")
+#     3. exact      value equals a label or code, ignoring case, accents and surrounding whitespace
+#     4. normalized value equals a label or code after keeping only letters and digits
+#                   ("Engineering" = "Engineering.", "Full-Time" = "Full time")
+#     5. prefix     one normalized string starts with the other, the shorter is at least `prefix_min_ratio` of the
+#                   longer and exactly one entry qualifies ("Indian" -> "India"; "american" is NOT taken as
+#                   "American Samoa" because the overlap is too short)
+#     6. fuzzy      difflib similarity of the normalized strings >= `fuzzy_threshold` and ahead of the runner-up
+#                   by `fuzzy_margin` (typos such as "Morocco" -> "Morrocco"); never an entry contained in the value
+#                   or the other way round ("Unmarried" is not "Married")
+#
+# Steps 1-4 are reliable (`Match.auto_accept` is True). Steps 5-6 are guesses: store them as suggested_code with
+# `Match.score` as suggestion_score and let a person confirm them, rather than sending them to KHDA directly.
+#
+
+RELIABLE_METHODS = frozenset({"confirmed", "alias", "exact", "normalized"})
+_NON_ALNUM = re.compile(r"[^0-9a-z]+")
+
+
+def fold(value: Optional[str]) -> str:
+    """Case-, accent- and whitespace-insensitive form, e.g. '  Marrïed ' -> 'married'."""
+    if value is None:
+        return ""
+    text = unicodedata.normalize("NFKD", str(value))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return " ".join(text.casefold().split())
+
+
+def normalize(value: Optional[str]) -> str:
+    """Letters and digits only, e.g. 'Full-Time' -> 'fulltime', 'Engineering.' -> 'engineering'."""
+    return _NON_ALNUM.sub("", fold(value))
+
+
+@dataclass(frozen=True)
+class Match:
+    """Result of a lookup. `code` is None when nothing matched; `candidates` lists ties / near misses."""
+
+    code: Optional[str]
+    label: Optional[str] = None
+    method: Optional[str] = None
+    score: float = 0.0
+    candidates: Tuple[Tuple[str, str, float], ...] = field(default_factory=tuple)
+
+    @property
+    def auto_accept(self) -> bool:
+        """True when the match is reliable enough to use without review."""
+        return self.method in RELIABLE_METHODS
+
+    def __bool__(self) -> bool:
+        return self.code is not None
+
+
+@dataclass(frozen=True)
+class _Entry:
+    code: str
+    label: str
+    folded_label: str
+    folded_code: str
+    norm_label: str
+    norm_code: str
+
+
+class KhdaMatcher:
+    """Matches Digii values against the KHDA code lists.
+
+    master_values: {list_name: [(code, label), ...]} - rows of khda_sync.master_value.
+    confirmed:     {(tenant_id, kind, digii_id): khda_code} - confirmed rows of khda_sync.digii_code_map
+                   (digii_id is compared case-, accent- and whitespace-insensitively).
+    aliases:       {list_name: {digii_value: code}} - optional synonyms that no string rule can find.
+    """
+
+    def __init__(
+        self,
+        master_values: Mapping[str, Iterable[Tuple[str, Optional[str]]]],
+        confirmed: Optional[Mapping[Tuple[str, str, str], str]] = None,
+        aliases: Optional[Mapping[str, Mapping[str, str]]] = None,
+        *,
+        prefix_min_ratio: float = 0.75,
+        prefix_min_length: int = 4,
+        fuzzy_threshold: float = 0.88,
+        fuzzy_margin: float = 0.05,
+    ) -> None:
+        self.prefix_min_ratio = prefix_min_ratio
+        self.prefix_min_length = prefix_min_length
+        self.fuzzy_threshold = fuzzy_threshold
+        self.fuzzy_margin = fuzzy_margin
+
+        self._lists: Dict[str, List[_Entry]] = {}
+        self._codes: Dict[str, Dict[str, _Entry]] = {}
+        for list_name, rows in master_values.items():
+            entries = []
+            for code, label in rows:
+                if code is None or str(code).strip() == "":
+                    continue
+                code = str(code).strip()
+                label = (label or "").strip()
+                entries.append(_Entry(code, label, fold(label), fold(code), normalize(label), normalize(code)))
+            self._lists[list_name] = entries
+            self._codes[list_name] = {e.code: e for e in entries}
+
+        self._confirmed: Dict[Tuple[str, str, str], str] = {}
+        for (tenant_id, kind, digii_id), code in (confirmed or {}).items():
+            if code is not None and str(code).strip():
+                self._confirmed[(str(tenant_id), kind, fold(digii_id))] = str(code).strip()
+
+        self._aliases: Dict[str, Dict[str, str]] = {
+            list_name: {fold(value): str(code).strip() for value, code in pairs.items()}
+            for list_name, pairs in (aliases or {}).items()
+        }
+
+    # ------------------------------------------------------------------ public API
+
+    def match(
+        self,
+        list_name: str,
+        value: Optional[str],
+        *,
+        tenant_id: Optional[str] = None,
+        kind: Optional[str] = None,
+        fuzzy: bool = True,
+        fuzzy_threshold: Optional[float] = None,
+        prefix_min_ratio: Optional[float] = None,
+    ) -> Match:
+        """Return the KHDA code for `value` in `list_name`.
+
+        kind:  digii_code_map kind to look up confirmed mappings under; defaults to `list_name`. Use it for
+               mappings keyed by something other than the value, e.g. kind="degree" with value=programme_types.id.
+        fuzzy: False stops after the reliable steps (confirmed / alias / exact / normalized).
+        fuzzy_threshold / prefix_min_ratio: override the matcher-wide values for this lookup.
+        """
+        if list_name not in self._lists:
+            raise KeyError(f"unknown KHDA list {list_name!r}")
+        if value is None or str(value).strip() == "":
+            return Match(None)
+
+        hit = self._confirmed_match(list_name, value, tenant_id, kind or list_name)
+        if hit:
+            return hit
+        hit = self._alias_match(list_name, value)
+        if hit:
+            return hit
+        if kind is not None and kind != list_name:
+            return Match(None)          # value is a key (e.g. an id), not text: no string matching
+
+        hit = self._exact_match(list_name, value) or self._normalized_match(list_name, value)
+        if hit or not fuzzy:
+            return hit or Match(None)
+        return (self._prefix_match(list_name, value, prefix_min_ratio)
+                or self._fuzzy_match(list_name, value, fuzzy_threshold))
+
+    def code(self, list_name: str, value: Optional[str], default: Optional[str] = None, **kwargs) -> Optional[str]:
+        """Code only, `default` when nothing matched - mirrors COALESCE(lookup, default) in the reports."""
+        return self.match(list_name, value, **kwargs).code or default
+
+    def lists(self) -> Sequence[str]:
+        return tuple(self._lists)
+
+    # ------------------------------------------------------------------ steps
+
+    def _entry(self, list_name: str, code: str) -> Optional[_Entry]:
+        return self._codes[list_name].get(code)
+
+    def _confirmed_match(self, list_name, value, tenant_id, kind) -> Optional[Match]:
+        if tenant_id is None:
+            return None
+        code = self._confirmed.get((str(tenant_id), kind, fold(value)))
+        entry = self._entry(list_name, code) if code else None
+        return Match(entry.code, entry.label, "confirmed", 1.0) if entry else None
+
+    def _alias_match(self, list_name, value) -> Optional[Match]:
+        code = self._aliases.get(list_name, {}).get(fold(value))
+        entry = self._entry(list_name, code) if code else None
+        return Match(entry.code, entry.label, "alias", 1.0) if entry else None
+
+    def _exact_match(self, list_name, value) -> Optional[Match]:
+        folded = fold(value)
+        for e in self._lists[list_name]:
+            if folded in (e.folded_label, e.folded_code):
+                return Match(e.code, e.label, "exact", 1.0)
+        return None
+
+    def _normalized_match(self, list_name, value) -> Optional[Match]:
+        norm = normalize(value)
+        if not norm:
+            return None
+        hits = [e for e in self._lists[list_name] if norm in (e.norm_label, e.norm_code)]
+        if len(hits) == 1:
+            return Match(hits[0].code, hits[0].label, "normalized", 1.0)
+        if len(hits) > 1:               # e.g. two labels that differ only in punctuation: ambiguous
+            return Match(None, candidates=tuple((e.code, e.label, 1.0) for e in hits))
+        return None
+
+    def _prefix_match(self, list_name, value, min_ratio=None) -> Optional[Match]:
+        min_ratio = self.prefix_min_ratio if min_ratio is None else min_ratio
+        norm = normalize(value)
+        if len(norm) < self.prefix_min_length:
+            return None
+        hits = []
+        for e in self._lists[list_name]:
+            label = e.norm_label
+            if not label:
+                continue
+            shorter, longer = sorted((norm, label), key=len)
+            if longer.startswith(shorter):
+                ratio = len(shorter) / len(longer)
+                if ratio >= min_ratio:
+                    hits.append((e, ratio))
+        if len(hits) == 1:
+            e, ratio = hits[0]
+            return Match(e.code, e.label, "prefix", ratio)
+        if len(hits) > 1:
+            return Match(None, candidates=tuple((e.code, e.label, r) for e, r in hits))
+        return None
+
+    def _fuzzy_match(self, list_name, value, threshold=None) -> Match:
+        threshold = self.fuzzy_threshold if threshold is None else threshold
+        norm = normalize(value)
+        if len(norm) < self.prefix_min_length:
+            return Match(None)
+        scored = []
+        for e in self._lists[list_name]:
+            if not e.norm_label:
+                continue
+            # one string inside the other is not a typo ('unmarried' contains 'married'): the prefix step judges
+            # those, fuzzy must not accept them
+            if e.norm_label in norm or norm in e.norm_label:
+                continue
+            scored.append((SequenceMatcher(None, norm, e.norm_label).ratio(), e))
+        scored.sort(key=lambda s: s[0], reverse=True)
+        top = tuple((e.code, e.label, round(s, 4)) for s, e in scored[:3])
+        if not scored:
+            return Match(None)
+        best_score, best = scored[0]
+        runner_up = scored[1][0] if len(scored) > 1 else 0.0
+        if best_score >= threshold and best_score - runner_up >= self.fuzzy_margin:
+            return Match(best.code, best.label, "fuzzy", best_score, top)
+        return Match(None, candidates=top)
 
 # ---------------------------------------------------------------------- helpers
 
@@ -398,19 +708,15 @@ def main() -> None:
     p.add_argument("--confirmed", type=Path, default=Path(CONFIRMED_PATH) if CONFIRMED_PATH else None,
                    help="confirmed khda_sync.digii_code_map export")
     p.add_argument("--strict", action="store_true", default=STRICT, help="do not apply prefix / fuzzy guesses")
-    p.add_argument("--offline", action="store_true", help="unit-test sample lists instead of --master")
     args = p.parse_args()
     if not args.input.is_file():
         sys.exit(f"input file not found: {args.input}  (set INPUT_PATH at the top of this script)")
 
-    # if args.offline:
-    #     from test_khda_match import MASTER_VALUES
-    #     matcher = KhdaMatcher(MASTER_VALUES)
-    else:
-        master_values = load_master_values_file(args.master)
-        confirmed = load_confirmed_file(args.confirmed) if args.confirmed else {}
-        matcher = KhdaMatcher(master_values, confirmed)
-        print(f"{sum(map(len, master_values.values()))} KHDA list entries, {len(confirmed)} confirmed mappings")
+
+    master_values = load_master_values_file(args.master)
+    confirmed = load_confirmed_file(args.confirmed) if args.confirmed else {}
+    matcher = KhdaMatcher(master_values, confirmed)
+    print(f"{sum(map(len, master_values.values()))} KHDA list entries, {len(confirmed)} confirmed mappings")
 
     header, rows = read_table(args.input)
     report = args.report or detect_report(header)
