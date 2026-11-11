@@ -1,8 +1,11 @@
 -- Institute - Leadership Contact Information report (CHEDS/KHDA "Institute - Leadership CntInfo" sheet).
 -- One row per leadership contact (regulatory_leadership_contact, Regulatory settings) of each institution (college).
 -- Contacts are kept as current values (the table has no academic year), so the report lists the current contacts
---   and Academic Year = the selected {{academic_year}}.
--- Filter: {{academic_year}} = Academic Year code from academic_period_filter.sql, e.g. 202526 (2025-26).
+--   and Academic Year = the college's current academic year (same rule as the Institute Overview report):
+--   academic year of the college's latest started regular term; no term set up -> academic year starting in September.
+--   Coded as <start year><end year YY>, e.g. 2025-26 -> 202526. No academic year filter.
+--   Past years: this report always returns today's contacts. Read what was submitted for an earlier year
+--   from khda_sync.ds_institute_leadership_contact_information_hist (filter on period).
 -- contact_source / assistant_source:
 --   STAFF    -> name, email and phones come from the linked staff user (user_attributes, authenticator, faculty /
 --               admin profile). A typed value on the contact row takes precedence when one is entered.
@@ -15,7 +18,7 @@ SELECT
     COALESCE(NULLIF(TRIM(crd.regulator_institution_code), ''),
              c.university_code)                                         AS `Institution Code`,                  -- regulator institution code, falls back to the university code
     c.college_name                                                      AS `Institution Name`,
-    {{academic_year}}                                                   AS `Academic Year`,                     -- selected academic year, e.g. 202526
+    cy.acad_year_start * 100 + MOD(cy.acad_year_start + 1, 100)         AS `Academic Year`,                     -- college's current academic year, e.g. 202526
     TRIM(rlc.position)                                                  AS `Executive position`,                -- Digii position text; coded to the Governance Positions list (PR / BOT / BOTC / BOG / BOGC) by khda_match/apply_khda_codes.py
     COALESCE(NULLIF(TRIM(rlc.name), ''),
              TRIM(CONCAT_WS(' ', NULLIF(TRIM(ua.f_name), ''),
@@ -55,6 +58,21 @@ JOIN (
     FROM regulatory_leadership_contact r
 ) bd ON bd.id = rlc.id
 JOIN college c                         ON c.college_id = rlc.college_id
+JOIN (
+    -- current academic year (start year): academic year of the college's current term
+    SELECT c2.college_id,
+           COALESCE(
+               (SELECT t.acad_year_start
+                FROM term t
+                WHERE ((t.all_programmes = 1 AND t.college_id = c2.college_id)
+                       OR t.programme_id IN (SELECT pr.programme_id FROM programme pr WHERE pr.college_id = c2.college_id))
+                  AND IFNULL(t.additional_term, 0) = 0
+                  AND t.starts <= CURDATE()
+                ORDER BY t.starts DESC, t.id DESC
+                LIMIT 1),
+               YEAR(CURDATE()) - (MONTH(CURDATE()) < 9)) AS acad_year_start -- no term set up: academic year starting in September
+    FROM college c2
+) cy                                   ON cy.college_id = c.college_id
 LEFT JOIN college_regulatory_details crd ON crd.college_id = c.college_id
 -- leadership contact (staff user)
 LEFT JOIN user_attributes ua           ON ua.ukid = rlc.staff_ukid AND rlc.contact_source = 'STAFF'
