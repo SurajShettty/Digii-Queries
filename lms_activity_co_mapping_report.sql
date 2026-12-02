@@ -9,7 +9,12 @@
 
   CO Mapped = Yes when at least one active CO mapping exists:
     Assignment / Activity -> obe_assignment_course_outcomes   (or on its gradebook assessment)
-    Quiz                  -> obe_quiz_course_outcomes per question (or on its gradebook assessment)
+    Quiz                  -> EVERY question must have a CO mapping; if even one question is
+                             unmapped the quiz shows No.
+                               Classic quiz       -> obe_quiz_course_outcomes (is_deleted = 0)
+                               Questionnaire quiz -> questionnaire_question_course_outcome
+                             Comprehension parents are skipped (their sub-questions count).
+                             Quizzes with no questions fall back to the gradebook assessment mapping.
     Direct Component      -> obe_class_assessment_course_outcomes
 
   Notes
@@ -77,12 +82,39 @@ FROM (
         COALESCE(cv.course_code, dcv.course_code, c.course_code, tc.course_code),
         TRIM(CONCAT_WS(' ', NULLIF(TRIM(ua.f_name), ''), NULLIF(TRIM(ua.m_name), ''), NULLIF(TRIM(ua.l_name), ''))),
         'LMS',
-        (SELECT COUNT(*) FROM obe_quiz_course_outcomes o
-           JOIN classroom_quiz_question qq ON qq.id = o.classroom_quiz_question_id
-          WHERE qq.quiz_id = q.id AND o.is_deleted = 0)
-      + (SELECT COUNT(*) FROM obe_class_assessment_course_outcomes o
-          WHERE o.assessment_id = q.assessment_id AND o.is_deleted = 0)
+        CASE
+            WHEN qc.q_total > 0 THEN IF(qc.q_unmapped = 0, 1, 0)   -- every question must carry a CO
+            ELSE (SELECT COUNT(*) FROM obe_class_assessment_course_outcomes o
+                   WHERE o.assessment_id = q.assessment_id AND o.is_deleted = 0)
+        END
     FROM classroom_quiz q
+    LEFT JOIN (
+        /* per-quiz question totals and how many have no active CO mapping */
+        SELECT qs.quiz_id,
+               COUNT(*)                         AS q_total,
+               SUM(qs.has_co = 0)               AS q_unmapped
+        FROM (
+            /* classic quiz questions */
+            SELECT qq.quiz_id,
+                   EXISTS (SELECT 1 FROM obe_quiz_course_outcomes o
+                            WHERE o.classroom_quiz_question_id = qq.id AND o.is_deleted = 0) AS has_co
+            FROM classroom_quiz_question qq
+            WHERE COALESCE(qq.is_parent, 0) = 0              -- skip comprehension parent containers
+
+            UNION ALL
+
+            /* questionnaire quiz questions */
+            SELECT cqq.classroom_quiz_id,
+                   EXISTS (SELECT 1 FROM questionnaire_question_course_outcome o
+                            WHERE o.questionnaire_question_id = qnq.id)
+            FROM classroom_quiz_questionnaire cqq
+            JOIN questionnaire_question qnq ON qnq.questionnaire_id = cqq.questionnaire_id
+            WHERE qnq.deleted_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM questionnaire_question ch
+                               WHERE ch.parent_question_id = qnq.id AND ch.deleted_at IS NULL)
+        ) qs
+        GROUP BY qs.quiz_id
+    ) qc ON qc.quiz_id = q.id
     JOIN class cl            ON cl.id = q.class_id
     JOIN term t              ON t.id = cl.term_id
     LEFT JOIN course c       ON c.course_id = cl.course_id
