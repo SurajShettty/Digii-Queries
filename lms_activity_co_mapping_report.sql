@@ -23,11 +23,11 @@
     - Subject / Course Code come from the term's course_version, falling back to
       the default course_version, then course, then term_course.
     - All timestamps converted from UTC to IST.
-    - Filter on term: uncomment the WHERE at the bottom.
+    - Terms: only the current term(s) and terms that ended within the last 200 days.
+      To narrow to one term, uncomment the AND x.term_id line at the bottom.
 */
 SELECT
-    ROW_NUMBER() OVER (ORDER BY x.term_name, x.subject, x.created_ts, x.activity_name) AS `S. No.`,
-    x.term_name                                                             AS `Term`,
+    x.term_name                                                            AS `Term`,
     x.activity_type                                                         AS `Activity Type`,
     x.activity_name                                                         AS `Activity Name`,
     DATE_FORMAT(CONVERT_TZ(x.created_ts, '+00:00', '+05:30'), '%d-%b-%Y %h:%i %p') AS `Creation Date & Time`,
@@ -162,5 +162,9 @@ FROM (
       AND NOT EXISTS (SELECT 1 FROM classroom_quiz q      WHERE q.assessment_id = ca.id)
       AND NOT EXISTS (SELECT 1 FROM classroom_discussion d WHERE d.assessment_id = ca.id)
 ) x
--- WHERE x.term_id = 35
-ORDER BY `S. No.`;
+JOIN term t ON t.id = x.term_id
+WHERE
+    ((t.starts <= current_date AND t.ends >= current_date) OR
+     (t.ends < current_date AND t.ends >= current_date - interval '200' day))
+-- AND x.term_id = 35
+ORDER BY x.term_name, x.subject, x.created_ts, x.activity_name;
