@@ -15,11 +15,16 @@
 --                            class_assessment (class_assessment_marks)
 --                          matched on course_id + student_ukid
 --                        EMS: ems_examination_student_marks
---                             -> ems_examination_schema_composition (exam_type_label = 'Class Work Assessment')
+--                             -> ems_examination_schema_composition -> schema_component
+--                             -> ems_examination_component_type (name = 'Internals')
 --                          matched on term_course_id + student_ukid
---                        IA Marks = gradebook (stored / calculated) if > 0, else EMS ('AB' if
---                        EMS marks the student absent), else gradebook (0). Max marks follow
---                        the source used; `Marks Source` says which was used.
+--                          every internal column added up (no labels used), skipping columns
+--                          that are empty for the whole course (placeholders, e.g. a 1-mark
+--                          'Class Work Assessment' in 25CHE120)
+--                        IA Marks = gradebook (stored / calculated) if > 0, else the EMS
+--                        internals total ('AB' if EMS marks the student absent in all of it),
+--                        else gradebook (0). Max marks follow the source used;
+--                        `Marks Source` says which was used.
 --                        Same logic as consolidated_ia_marks_report.sql.
 --   Attendance         : class_attendance -> lesson (is_cancelled = 0)
 --                          -> UDC_09_USER_ATTENDANCE_STATUS.final_status
@@ -35,8 +40,9 @@
 --   * Attendance counts only lessons where the student's attendance was marked.
 --   * Lesson dates are compared with DATE(lesson.start), as in the other attendance queries.
 --   * The gradebook CWA is the class's final column (is_final_component = 1), so its name
---     doesn't matter. The EMS fallback is matched by label: if EMS names it differently in
---     some courses, list every variant in the EMS IN (...) filter.
+--     doesn't matter. The EMS fallback uses the component type, not the column labels.
+--   * An EMS internal column where every student in the course scored 0 is treated as an
+--     empty placeholder and left out of both marks and max marks.
 --   * EMS marks are only as fresh as the last Sync Marks; they are used only when the
 --     gradebook gives 0 / nothing.
 --   * If a course has more than one class with an IA mark for the student, the HIGHEST is shown.
@@ -145,17 +151,37 @@ gb AS (
     GROUP BY p.course_id, w.student_ukid
 ),
 -- IA marks: EMS fallback
-em AS (
-    SELECT m.student_ukid, m.term_course_id,
-           MAX(m.marks)            AS marks,
-           MIN(m.is_attended)      AS is_attended,
-           MAX(comp.maximum_marks) AS max_marks
+-- EMS columns of the 'Internals' component type (every internal column on the
+-- Course Results screen, whatever its label)
+ems_col AS (
+    SELECT m.term_course_id, m.student_ukid, m.exam_schema_composition_id,
+           m.marks, m.is_attended, comp.maximum_marks
     FROM ems_examination_student_marks m
     JOIN ems_examination_schema_composition comp ON comp.id = m.exam_schema_composition_id
-                                                AND comp.exam_type_label IN ('Class Work Assessment') -- FILTER: EMS IA label(s)
+    JOIN ems_examination_schema_component sc    ON sc.id = comp.schema_component_id
+    JOIN ems_examination_component_type ct      ON ct.id = sc.component_type_id
+                                               AND ct.name = 'Internals'              -- FILTER: EMS internal component type
     JOIN term_course tc ON tc.id = m.term_course_id AND tc.term_id = 41               -- FILTER: term id
     JOIN stu s          ON s.ukid = m.student_ukid
-    GROUP BY m.student_ukid, m.term_course_id
+),
+-- columns actually in use: someone in the course scored > 0 (drops empty placeholders such as
+-- a 1-mark 'Class Work Assessment' nobody filled in)
+ems_used AS (
+    SELECT term_course_id, exam_schema_composition_id
+    FROM ems_col
+    GROUP BY term_course_id, exam_schema_composition_id
+    HAVING MAX(marks) > 0
+),
+-- EMS internals total per student x course
+em AS (
+    SELECT c.term_course_id, c.student_ukid,
+           SUM(c.marks)         AS marks,
+           MAX(c.is_attended)   AS is_attended,
+           SUM(c.maximum_marks) AS max_marks
+    FROM ems_col c
+    JOIN ems_used u ON u.term_course_id = c.term_course_id
+                   AND u.exam_schema_composition_id = c.exam_schema_composition_id
+    GROUP BY c.term_course_id, c.student_ukid
 ),
 -- attendance per student x course
 att AS (
@@ -190,7 +216,7 @@ SELECT
               ELSE gb.max_marks END AS DOUBLE)              AS `IA Max Marks`,
     CASE WHEN gb.marks > 0 AND gb.stored_marks > 0       THEN 'Gradebook (stored)'
          WHEN gb.marks > 0                               THEN 'Gradebook (calculated)'
-         WHEN em.marks IS NOT NULL OR em.is_attended = 0 THEN 'EMS (synced CWA)'
+         WHEN em.marks IS NOT NULL OR em.is_attended = 0 THEN 'EMS (internals total)'
          WHEN gb.marks IS NOT NULL                       THEN 'Gradebook (stored)'
          END                                                AS `Marks Source`,
     COALESCE(att.present, 0)                                AS `Classes Attended`,

@@ -15,13 +15,16 @@
 --     a child component's marks = its stored value, or (if 0 / missing) the sum of its own parts
 --   Gradebook CWA = stored CWA if > 0, else the calculated CWA.
 --
---   EMS fallback: in some courses the gradebook "Class Work Assessment" is only a placeholder
---   (max marks 1, no parts configured, stored 0) and the real marks live in other columns
---   (e.g. 25CAI180, term 41: IA-COMPONENT 25 + AAT-COMPONENT 21 = CIE-COMPONENT 46). The EMS
---   Course Results screen holds the right value in its 'Class Work Assessment' column
---   (ems_examination_student_marks, pushed by Sync Marks).
+--   EMS fallback: in some courses the gradebook CWA is only a placeholder (max marks 1, no
+--   parts configured, stored 0) and the real marks are in EMS (Course Results screen,
+--   ems_examination_student_marks, pushed by Sync Marks). No labels are used: every EMS column
+--   whose component type is 'Internals' is added up, skipping columns that are
+--   empty for the whole course (placeholders). E.g.
+--     25CAI180, term 41: 'Class Work Assessment' 46/50 (IA 25 + AAT 21)
+--     25CHE120, term 41: 'CIE Theory' 28.15/50 + 'CIE Practical' 13/25 = 41.15/75
+--                        ('Class Work Assessment' 0/1 is empty for everyone, so skipped)
 --
---   IA Marks = gradebook CWA if > 0, else EMS 'Class Work Assessment', else gradebook (0).
+--   IA Marks = gradebook CWA if > 0, else the EMS internals total, else gradebook (0).
 --   Max Marks follows the source used. `Marks Source` says which was used.
 --
 -- Filters are written into the query: change the lines marked  -- FILTER.
@@ -33,6 +36,8 @@
 --     (e.g. theory + lab), the highest gradebook CWA is used and `Class` lists all of them.
 --   * EMS marks are only as fresh as the last Sync Marks; they are used only when the
 --     gradebook gives 0 / nothing.
+--   * An EMS internal column where every student in the course scored 0 is treated as an
+--     empty placeholder and left out of both marks and max marks.
 
 WITH
 -- students in scope (filter first, so every marks table below is cut down to them)
@@ -130,19 +135,39 @@ gb AS (
     JOIN term_course tc ON tc.term_id = fc.term_id AND tc.course_id = fc.course_id
     GROUP BY tc.id, w.student_ukid
 ),
--- EMS 'Class Work Assessment' marks (what the Course Results screen shows after Sync Marks)
-ems AS (
-    SELECT m.term_course_id, m.student_ukid,
-           MAX(m.marks)            AS marks,
-           MAX(comp.maximum_marks) AS max_marks
+-- EMS columns of the 'Internals' component type (every internal column on the
+-- Course Results screen, whatever its label)
+ems_col AS (
+    SELECT m.term_course_id, m.student_ukid, m.exam_schema_composition_id,
+           m.marks, m.is_attended, comp.maximum_marks
     FROM ems_examination_student_marks m
     JOIN ems_examination_schema_composition comp ON comp.id = m.exam_schema_composition_id
-                                                AND comp.exam_type_label = 'Class Work Assessment'
-    JOIN term_course tc ON tc.id = m.term_course_id AND tc.term_id = 41 -- FILTER: term id
+    JOIN ems_examination_schema_component sc    ON sc.id = comp.schema_component_id
+    JOIN ems_examination_component_type ct      ON ct.id = sc.component_type_id
+                                               AND ct.name = 'Internals'              -- FILTER: EMS internal component type
+    JOIN term_course tc ON tc.id = m.term_course_id AND tc.term_id = 41               -- FILTER: term id
     JOIN stu s          ON s.ukid = m.student_ukid
-    GROUP BY m.term_course_id, m.student_ukid
 ),
--- one row per course x student: gradebook CWA if > 0, else EMS CWA, else gradebook (0)
+-- columns actually in use: someone in the course scored > 0 (drops empty placeholders such as
+-- a 1-mark 'Class Work Assessment' nobody filled in)
+ems_used AS (
+    SELECT term_course_id, exam_schema_composition_id
+    FROM ems_col
+    GROUP BY term_course_id, exam_schema_composition_id
+    HAVING MAX(marks) > 0
+),
+-- EMS internals total per course x student
+ems AS (
+    SELECT c.term_course_id, c.student_ukid,
+           SUM(c.marks)         AS marks,
+           MAX(c.is_attended)   AS is_attended,
+           SUM(c.maximum_marks) AS max_marks
+    FROM ems_col c
+    JOIN ems_used u ON u.term_course_id = c.term_course_id
+                   AND u.exam_schema_composition_id = c.exam_schema_composition_id
+    GROUP BY c.term_course_id, c.student_ukid
+),
+-- one row per course x student: gradebook CWA if > 0, else EMS internals total, else gradebook (0)
 final AS (
     SELECT k.term_course_id, k.student_ukid, g.class_name,
            CASE WHEN g.marks > 0         THEN g.marks
@@ -153,7 +178,7 @@ final AS (
                 ELSE g.max_marks END                                     AS max_marks,
            CASE WHEN g.marks > 0 AND g.stored_marks > 0 THEN 'Gradebook (stored)'
                 WHEN g.marks > 0                        THEN 'Gradebook (calculated)'
-                WHEN e.marks IS NOT NULL                THEN 'EMS (synced CWA)'
+                WHEN e.marks IS NOT NULL                THEN 'EMS (internals total)'
                 ELSE 'Gradebook (stored)' END                            AS source
     FROM (SELECT term_course_id, student_ukid FROM gb
           UNION
@@ -183,3 +208,4 @@ LEFT JOIN course crs            ON crs.course_id = tc.course_id
 JOIN stu s                      ON s.ukid = f.student_ukid
 JOIN user_attributes ua         ON ua.ukid = f.student_ukid
 ORDER BY ua.registration_id, `Course Code`;
+e

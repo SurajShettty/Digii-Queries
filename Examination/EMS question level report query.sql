@@ -31,12 +31,26 @@ SELECT
     resp.multi_value_response,
     resp.content_text,
     resp.response_marks,
+    sm.first_eval_marks,
+    sm.second_eval_marks,
+    sm.third_eval_marks,
+    sm.revaluation_marks,
+    oc.marks AS consolidated_marks,
+    -- consolidated mark, else the only evaluator's mark, else the mark on the online response.
+    -- Blank if several evaluators marked it and there is no consolidated mark.
+    CASE
+        WHEN oc.marks IS NOT NULL THEN oc.marks
+        WHEN sm.slot_count = 1 THEN sm.single_slot_marks
+        WHEN sm.question_id IS NULL THEN resp.response_marks
+    END AS question_marks,
+    eas.marks AS answer_sheet_total,
     eas.status AS answer_sheet_status,
     eas.deadline,
     CONCAT(ev.f_name, ' ', ev.l_name) AS evaluator_name,
     ev.registration_id AS evaluator_reg_id,
     CASE
         WHEN ema.id IS NULL THEN 'NO_ASSESSMENT'
+        WHEN resp.has_response IS NULL AND sm.question_id IS NOT NULL THEN 'MARKS_ONLY'
         WHEN qr.id IS NULL THEN 'NOT_RESPONDED'
         WHEN resp.has_response IS NULL THEN 'NO_RESPONSE_TO_QUESTION'
         ELSE 'RESPONDED'
@@ -65,24 +79,39 @@ FROM
     ems_assessment_schedule esch ON esch.id = ema.assessment_schedule_id
         LEFT JOIN
     ems_assessment_question_paper eaqp ON eaqp.assessment_id = ema.id
+        AND eaqp.deleted = 0
         -- the student's answer sheet for this paper (drives which set they took)
         LEFT JOIN
     ems_assessment_answer_sheet eas ON eas.question_paper_id = eaqp.id
         AND eas.examinee_ukid = cs.ukid
+        -- sheets marked by evaluator slot can have no questionnaire_response:
+        -- work out the set from the questions that were marked (limited to this paper's own sets)
+        LEFT JOIN
+    (SELECT 
+        m.answer_sheet_id,
+            MAX(mq.questionnaire_id) AS questionnaire_id,
+            MAX(CASE WHEN m.slot = 'FIRST' THEN m.evaluator_ukid END) AS first_evaluator_ukid
+    FROM
+        ems_answer_sheet_slot_marks m
+    JOIN ems_assessment_answer_sheet ms ON ms.id = m.answer_sheet_id
+    JOIN questionnaire_question mq ON mq.id = m.question_id
+    JOIN ems_assessment_question_paper_set mps ON mps.question_paper_id = ms.question_paper_id
+        AND mps.questionnaire_id = mq.questionnaire_id
+    GROUP BY m.answer_sheet_id) marked_set ON marked_set.answer_sheet_id = eas.id
         -- evaluator who marked this answer sheet
         LEFT JOIN
-    user_attributes ev ON ev.ukid = eas.evaluator_ukid
+    user_attributes ev ON ev.ukid = COALESCE(eas.evaluator_ukid, marked_set.first_evaluator_ukid)
         -- the response tied to THAT answer sheet -> the one set the student actually took
         LEFT JOIN
     questionnaire_response qr ON qr.entity_id = eas.id
         AND qr.entity_name = 'EXAM_ANSWER_SHEET'
         AND qr.student_ukid = cs.ukid
         LEFT JOIN
-    questionnaire q ON q.id = qr.questionnaire_id
+    questionnaire q ON q.id = COALESCE(qr.questionnaire_id, marked_set.questionnaire_id)
         -- only the student's set, just for set_label
         LEFT JOIN
     ems_assessment_question_paper_set eaqps ON eaqps.question_paper_id = eaqp.id
-        AND eaqps.questionnaire_id = qr.questionnaire_id
+        AND eaqps.questionnaire_id = q.id
         LEFT JOIN
     questionnaire_question qq ON qq.questionnaire_id = q.id
         AND qq.deleted_at IS NULL
@@ -127,12 +156,34 @@ FROM
         qqr.is_deleted = 0
     GROUP BY qqr.questionnaire_response_id , qqr.question_id) resp ON resp.questionnaire_response_id = qr.id
         AND resp.question_id = qq.id
+        -- question-wise marks given by each evaluator slot
+        LEFT JOIN
+    (SELECT 
+        answer_sheet_id,
+            question_id,
+            MAX(CASE WHEN slot = 'FIRST' THEN marks END) AS first_eval_marks,
+            MAX(CASE WHEN slot = 'SECOND' THEN marks END) AS second_eval_marks,
+            MAX(CASE WHEN slot = 'THIRD' THEN marks END) AS third_eval_marks,
+            MAX(CASE WHEN slot = 'REVALUATION' THEN marks END) AS revaluation_marks,
+            COUNT(DISTINCT slot) AS slot_count,
+            MAX(marks) AS single_slot_marks
+    FROM
+        ems_answer_sheet_slot_marks
+    GROUP BY answer_sheet_id , question_id) sm ON sm.answer_sheet_id = eas.id
+        AND sm.question_id = qq.id
+        LEFT JOIN
+    (SELECT 
+        answer_sheet_id, question_id, MAX(marks) AS marks
+    FROM
+        ems_answer_sheet_obe_consolidation
+    GROUP BY answer_sheet_id , question_id) oc ON oc.answer_sheet_id = eas.id
+        AND oc.question_id = qq.id
         LEFT JOIN
     proctor_user_session pus ON pus.entity_id = ema.id
         AND pus.ukid = cs.ukid
 WHERE
 
- -- crs.course_code in ('MG3994')
+  crs.course_code in ('MGT4OP196')
 --     eas.answer_sheet_number = '00033422'
- esch.name = 'Global Futures Scholarship Test - June 2026'
+ -- esch.name = 'Global Futures Scholarship Test - June 2026'
 ORDER BY cs.class_id , cs.ukid , ema.start_datetime , qq.sequence_label;
